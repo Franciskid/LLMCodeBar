@@ -270,17 +270,27 @@ enum UsageRefresher {
             if let plan = snapshot.account.plan {
                 profile.accountPlan = plan
             }
-            profile.usage = UsageInfo(
-                source: "antigravity-ls",
-                status: snapshot.windows.isEmpty ? "Gemini usage unavailable" : nil,
-                windows: snapshot.windows,
-                creditsRemaining: nil,
-                accountEmail: snapshot.account.email ?? profile.accountEmail,
-                accountPlan: snapshot.account.plan ?? profile.accountPlan,
-                updatedAt: Date(),
-                manualResets: nil)
-            profile.usageStale = false
-            profile.refreshError = nil
+            if snapshot.windows.isEmpty {
+                applyFailure(
+                    &profile,
+                    source: "antigravity-ls",
+                    error: NSError(
+                        domain: "LLMUsageBar.Gemini",
+                        code: 2,
+                        userInfo: [NSLocalizedDescriptionKey: "Gemini usage unavailable"]))
+            } else {
+                profile.usage = UsageInfo(
+                    source: "antigravity-ls",
+                    status: nil,
+                    windows: snapshot.windows,
+                    creditsRemaining: nil,
+                    accountEmail: snapshot.account.email ?? profile.accountEmail,
+                    accountPlan: snapshot.account.plan ?? profile.accountPlan,
+                    updatedAt: Date(),
+                    manualResets: nil)
+                profile.usageStale = false
+                profile.refreshError = nil
+            }
         } catch {
             applyFailure(&profile, source: "antigravity-ls", error: error)
         }

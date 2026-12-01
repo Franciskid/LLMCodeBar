@@ -14,6 +14,19 @@ struct OverflowAccountSummary {
     let tooltip: String
 }
 
+/// Scroll-derived state for one account in the overflow dock: how far it is scrolled
+/// out of view (`0` = visible in the list, `1` = collapsed into the dock) and which
+/// edge of the scroll viewport it crossed.
+struct OverflowChipState: Equatable {
+    enum Edge: Equatable {
+        case below
+        case above
+    }
+
+    var visibility: CGFloat
+    var edge: Edge
+}
+
 /// App icon with the account's short white-capsule label across its bottom edge,
 /// matching the menu bar badge style so multiple accounts of one app stay distinct.
 final class BadgedAppIconView: NSView {
@@ -65,8 +78,10 @@ final class BadgedAppIconView: NSView {
     }
 }
 
-/// Concentric circular gauge: outer ring for the 5h session limit and inner ring for
-/// the 7d weekly limit, or a single bold ring for monthly-only accounts (Mistral).
+/// GPU-backed concentric circular gauge: outer ring for the 5h session limit and inner
+/// ring for the 7d weekly limit, or a single bold ring for monthly-only accounts (Mistral).
+/// Uses `CAShapeLayer.strokeEnd` so the arcs sweep open smoothly in 1:1 lockstep with
+/// trackpad scrolling without redrawing on the CPU.
 final class ConcentricRingView: NSView {
     static let size = NSSize(width: 24, height: 24)
 
@@ -74,59 +89,106 @@ final class ConcentricRingView: NSView {
     private let secondaryPercent: Double?
     private let isMonthlyOnly: Bool
 
+    private let outerTrack = CAShapeLayer()
+    private let outerArc = CAShapeLayer()
+    private let innerTrack = CAShapeLayer()
+    private let innerArc = CAShapeLayer()
+
+    private let outerTargetEnd: CGFloat
+    private let innerTargetEnd: CGFloat
+    private var currentSweep: CGFloat = 1
+
     init(primaryPercent: Double?, secondaryPercent: Double?, isMonthlyOnly: Bool) {
         self.primaryPercent = primaryPercent
         self.secondaryPercent = secondaryPercent
         self.isMonthlyOnly = isMonthlyOnly
+        self.outerTargetEnd = Self.arcFraction(for: primaryPercent)
+        self.innerTargetEnd = (!isMonthlyOnly && primaryPercent != nil) ? Self.arcFraction(for: secondaryPercent) : 0
         super.init(frame: NSRect(origin: .zero, size: Self.size))
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+
+        let center = CGPoint(x: Self.size.width / 2, y: Self.size.height / 2)
+        let isDual = !isMonthlyOnly && primaryPercent != nil && secondaryPercent != nil
+        let outerRadius: CGFloat = isDual ? 9.2 : 8.2
+        let outerWidth: CGFloat = isDual ? 2.5 : (primaryPercent == nil ? 2.4 : 3.1)
+
+        Self.configureRing(track: outerTrack, arc: outerArc, center: center, radius: outerRadius, lineWidth: outerWidth, fullCircle: (primaryPercent ?? 0) >= 99.5)
+        layer?.addSublayer(outerTrack)
+        layer?.addSublayer(outerArc)
+
+        if isDual {
+            Self.configureRing(track: innerTrack, arc: innerArc, center: center, radius: 5.3, lineWidth: 2.3, fullCircle: (secondaryPercent ?? 0) >= 99.5)
+            layer?.addSublayer(innerTrack)
+            layer?.addSublayer(innerArc)
+        }
+
+        applyColors()
+        setSweep(1)
     }
 
     required init?(coder: NSCoder) { nil }
 
     override var intrinsicContentSize: NSSize { Self.size }
 
-    override func draw(_ dirtyRect: NSRect) {
-        let center = NSPoint(x: bounds.midX, y: bounds.midY)
-        guard let primaryPercent else {
-            drawRing(center: center, radius: 8.2, lineWidth: 2.4, percent: nil)
-            return
+    private static func arcFraction(for percent: Double?) -> CGFloat {
+        guard let percent, percent > 0.1 else { return 0 }
+        if percent >= 99.5 { return 1 }
+        return CGFloat(max(0.03, min(1.0, percent / 100.0)))
+    }
+
+    private static func configureRing(track: CAShapeLayer, arc: CAShapeLayer, center: CGPoint, radius: CGFloat, lineWidth: CGFloat, fullCircle: Bool) {
+        // Non-flipped Cartesian coordinates (+Y up): +pi/2 is 12 o'clock; clockwise: true sweeps
+        // clockwise around the dial as strokeEnd grows from 0 to 1.
+        let path = CGMutablePath()
+        path.addArc(center: center, radius: radius, startAngle: .pi / 2, endAngle: .pi / 2 - 2 * .pi, clockwise: true)
+
+        for shape in [track, arc] {
+            shape.frame = CGRect(origin: .zero, size: size)
+            shape.path = path
+            shape.fillColor = nil
+            shape.lineWidth = lineWidth
+            shape.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
         }
-        if !isMonthlyOnly, let secondaryPercent {
-            drawRing(center: center, radius: 9.2, lineWidth: 2.5, percent: primaryPercent)
-            drawRing(center: center, radius: 5.3, lineWidth: 2.3, percent: secondaryPercent)
-        } else {
-            drawRing(center: center, radius: 8.2, lineWidth: 3.1, percent: primaryPercent)
+        arc.lineCap = fullCircle ? .butt : .round
+        arc.strokeStart = 0
+    }
+
+    /// Scrubs how far the ring arcs have drawn open (`0` = empty, `1` = full target value).
+    func setSweep(_ sweep: CGFloat) {
+        let clamped = min(1, max(0, sweep))
+        guard abs(clamped - currentSweep) > 0.002 || outerArc.strokeEnd != outerTargetEnd * clamped else { return }
+        currentSweep = clamped
+        outerArc.strokeEnd = outerTargetEnd * clamped
+        if innerArc.superlayer != nil {
+            innerArc.strokeEnd = innerTargetEnd * clamped
         }
     }
 
-    private func drawRing(center: NSPoint, radius: CGFloat, lineWidth: CGFloat, percent: Double?) {
-        let trackRect = NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
-        let track = NSBezierPath(ovalIn: trackRect)
-        track.lineWidth = lineWidth
-        NSColor.labelColor.withAlphaComponent(0.14).setStroke()
-        track.stroke()
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColors()
+    }
 
-        guard let percent, percent > 0.1 else { return }
-        let color = QuotaWindowView.color(for: percent)
-        color.setStroke()
-        if percent >= 99.5 {
-            let full = NSBezierPath(ovalIn: trackRect)
-            full.lineWidth = lineWidth
-            full.stroke()
-            return
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        for shape in [outerTrack, outerArc, innerTrack, innerArc] {
+            shape.contentsScale = scale
         }
-        let frac = max(0.025, min(1.0, percent / 100.0))
-        let arc = NSBezierPath()
-        arc.lineWidth = lineWidth
-        arc.lineCapStyle = .round
-        arc.appendArc(
-            withCenter: center,
-            radius: radius,
-            startAngle: 90,
-            endAngle: 90 - CGFloat(360.0 * frac),
-            clockwise: true
-        )
-        arc.stroke()
+    }
+
+    private func applyColors() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let trackColor = NSColor.labelColor.withAlphaComponent(0.14).cgColor
+            outerTrack.strokeColor = trackColor
+            innerTrack.strokeColor = trackColor
+            outerArc.strokeColor = primaryPercent.map { QuotaWindowView.color(for: $0).cgColor }
+            innerArc.strokeColor = secondaryPercent.map { QuotaWindowView.color(for: $0).cgColor }
+        }
+        CATransaction.commit()
     }
 }
 
@@ -141,6 +203,7 @@ final class CompressedAccountChipView: NSView {
     let naturalWidth: CGFloat
     var onSelect: (() -> Void)?
 
+    private let ringView: ConcentricRingView
     private var trackingArea: NSTrackingArea?
     private var isHovering = false {
         didSet {
@@ -188,6 +251,13 @@ final class CompressedAccountChipView: NSView {
         let width = leftPad + BadgedAppIconView.size.width + iconGap + ConcentricRingView.size.width + ringGap + textColWidth + rightPad
         self.naturalWidth = width
 
+        let ring = ConcentricRingView(
+            primaryPercent: summary.primaryPercent,
+            secondaryPercent: summary.secondaryPercent,
+            isMonthlyOnly: summary.isMonthlyOnly
+        )
+        self.ringView = ring
+
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: Self.height))
         wantsLayer = true
         layer?.cornerRadius = 8
@@ -206,20 +276,15 @@ final class CompressedAccountChipView: NSView {
         addSubview(iconView)
 
         let ringX = iconView.frame.maxX + iconGap
-        let ringView = ConcentricRingView(
-            primaryPercent: summary.primaryPercent,
-            secondaryPercent: summary.secondaryPercent,
-            isMonthlyOnly: summary.isMonthlyOnly
-        )
-        ringView.frame = NSRect(
+        ring.frame = NSRect(
             x: ringX,
             y: (Self.height - ConcentricRingView.size.height) / 2,
             width: ConcentricRingView.size.width,
             height: ConcentricRingView.size.height
         )
-        addSubview(ringView)
+        addSubview(ring)
 
-        let textX = ringView.frame.maxX + ringGap
+        let textX = ring.frame.maxX + ringGap
         if let bottomText {
             let topLabel = Self.makeLabel(topText, font: topFont, color: topColor)
             topLabel.frame = NSRect(x: textX, y: 4, width: textColWidth, height: 12)
@@ -238,6 +303,10 @@ final class CompressedAccountChipView: NSView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func setRingSweep(_ sweep: CGFloat) {
+        ringView.setSweep(sweep)
+    }
 
     private static func makeLabel(_ text: String, font: NSFont, color: NSColor) -> NSTextField {
         let label = NSTextField(labelWithString: text)
@@ -300,14 +369,22 @@ final class CompressedAccountChipView: NSView {
     }
 }
 
-/// Fixed-height horizontal dock below the scrollable accounts list. Every account's
-/// compact chip is pre-built once and scrubbed smoothly 1:1 with the native scroll
-/// offset as cards enter or leave the visible viewport — zero view churn during scroll.
+/// Fixed-height horizontal dock below the scrollable accounts list.
+///
+/// Orders off-screen chips in continuous conveyor-belt order (`[...below, ...above]`):
+/// - Scrolling **down** moves chips right-to-left: the next card lifts out from the left
+///   directly into the bottom of the list while scrolled-away top cards glide in from the right.
+/// - Scrolling **up** mirrors it left-to-right: top cards exit to the right while bottom
+///   cards tuck back down into the left.
+///
+/// Every chip is pre-built once and scrubbed 1:1 with native scroll offset using pure
+/// GPU layer transforms and `CAShapeLayer.strokeEnd` ring sweeps — zero redraws during scroll.
 final class OverflowDockView: NSView {
     static let width: CGFloat = 320
     static let height: CGFloat = 46
     private static let horizontalInset: CGFloat = 12
     private static let chipGap: CGFloat = 6
+    private static let dividerSlotWidth: CGFloat = 10
 
     override var isFlipped: Bool { true }
 
@@ -318,9 +395,16 @@ final class OverflowDockView: NSView {
     }
 
     private let separator = NSBox()
+    /// Subtle hairline pill separating `.below` (left) and `.above` (right) chips when
+    /// both sides have scrolled-out accounts mid-scroll.
+    private let groupDivider = NSView()
     private var slots: [Slot] = []
-    private(set) var visibilities: [CGFloat] = []
+    private(set) var states: [OverflowChipState] = []
+    /// The current left-to-right index order of visible chips (`[...below, ...above]`).
+    private(set) var displayedOrder: [Int] = []
     var onSelectIndex: ((Int) -> Void)?
+
+    var visibilities: [CGFloat] { states.map(\.visibility) }
 
     init(summaries: [OverflowAccountSummary]) {
         super.init(frame: NSRect(x: 0, y: 0, width: Self.width, height: Self.height))
@@ -337,6 +421,11 @@ final class OverflowDockView: NSView {
         )
         addSubview(separator)
 
+        groupDivider.wantsLayer = true
+        groupDivider.layer?.cornerRadius = 0.75
+        groupDivider.isHidden = true
+        addSubview(groupDivider)
+
         var built: [Slot] = []
         for (index, summary) in summaries.enumerated() {
             let clip = ClipView(frame: .zero)
@@ -350,46 +439,85 @@ final class OverflowDockView: NSView {
             built.append(Slot(clip: clip, chip: chip, fullWidth: chip.naturalWidth))
         }
         self.slots = built
-        self.visibilities = Array(repeating: -1, count: built.count)
+        self.states = Array(repeating: OverflowChipState(visibility: -1, edge: .below), count: built.count)
+        applyDividerColor()
     }
 
     required init?(coder: NSCoder) { nil }
 
-    /// Smoothstep chip visibility (0 = card is in view, 1 = card is scrolled out of view).
-    /// Ramps smoothly as a card goes from 35% hidden to 85% hidden so half-scrolling feels
-    /// natural with no sudden pop or forced snapping.
-    static func visibility(forCardRect cardRect: NSRect, inVisibleRect visibleRect: NSRect) -> CGFloat {
-        guard cardRect.height > 0 else { return 0 }
-        let overlap = max(0, min(cardRect.maxY, visibleRect.maxY) - max(cardRect.minY, visibleRect.minY))
-        let hiddenFrac = 1 - (overlap / cardRect.height)
-        let raw = min(1, max(0, (hiddenFrac - 0.35) / (0.85 - 0.35)))
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyDividerColor()
+    }
+
+    private func applyDividerColor() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            groupDivider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.75).cgColor
+        }
+        CATransaction.commit()
+    }
+
+    /// Smoothstep helper over `[edge0, edge1]`.
+    static func smoothstep(_ edge0: CGFloat, _ edge1: CGFloat, _ x: CGFloat) -> CGFloat {
+        let raw = min(1, max(0, (x - edge0) / (edge1 - edge0)))
         return raw * raw * (3 - 2 * raw)
     }
 
-    /// Scrubs pre-mounted chips to match each card's current hidden visibility [0...1].
-    func update(visibilities next: [CGFloat]) {
+    /// Computes both how hidden a card is (`0...1`) and which edge (`.below` vs `.above`)
+    /// it crossed relative to the scroll viewport.
+    static func state(forCardRect cardRect: NSRect, inVisibleRect visibleRect: NSRect) -> OverflowChipState {
+        guard cardRect.height > 0 else { return OverflowChipState(visibility: 0, edge: .below) }
+        let overlap = max(0, min(cardRect.maxY, visibleRect.maxY) - max(cardRect.minY, visibleRect.minY))
+        let hiddenFrac = 1 - (overlap / cardRect.height)
+        let edge: OverflowChipState.Edge = cardRect.midY < visibleRect.midY ? .above : .below
+        return OverflowChipState(visibility: smoothstep(0.28, 0.88, hiddenFrac), edge: edge)
+    }
+
+    /// Convenience accessor returning just the smoothstep visibility `[0...1]`.
+    static func visibility(forCardRect cardRect: NSRect, inVisibleRect visibleRect: NSRect) -> CGFloat {
+        state(forCardRect: cardRect, inVisibleRect: visibleRect).visibility
+    }
+
+    /// Scrubs pre-mounted chips in continuous conveyor-belt order (`[...below, ...above]`).
+    func update(states next: [OverflowChipState]) {
         guard next.count == slots.count else { return }
         var changed = false
         for i in 0..<next.count {
-            if abs(next[i] - visibilities[i]) > 0.0005 {
+            if next[i].edge != states[i].edge || abs(next[i].visibility - states[i].visibility) > 0.0005 {
                 changed = true
                 break
             }
         }
         guard changed else { return }
-        visibilities = next
+        states = next
+
+        let belowIndices = (0..<next.count).filter { next[$0].edge == .below && next[$0].visibility > 0.002 }
+        let aboveIndices = (0..<next.count).filter { next[$0].edge == .above && next[$0].visibility > 0.002 }
+        let ordered = belowIndices + aboveIndices
+        displayedOrder = ordered
+
+        let maxBelow = belowIndices.map { next[$0].visibility }.max() ?? 0
+        let maxAbove = aboveIndices.map { next[$0].visibility }.max() ?? 0
+        let dividerT = min(maxBelow, maxAbove)
 
         let availableWidth = Self.width - Self.horizontalInset * 2
-        var activeWidths: CGFloat = 0
-        var activeGapWeight: CGFloat = 0
-        var lastActiveT: CGFloat = 0
-        for (slot, t) in zip(slots, next) where t > 0.002 {
-            activeWidths += slot.fullWidth * t
-            activeGapWeight += t
-            lastActiveT = t
+        var desiredTotal: CGFloat = 0
+        for (pos, index) in ordered.enumerated() {
+            let t = next[index].visibility
+            desiredTotal += slots[index].fullWidth * t
+            if pos < ordered.count - 1 {
+                // Between the last below chip and first above chip, replace the plain gap
+                // with the subtle group divider slot once both sides are present.
+                let isBoundary = pos == belowIndices.count - 1 && !aboveIndices.isEmpty
+                if isBoundary {
+                    desiredTotal += Self.dividerSlotWidth * dividerT + Self.chipGap * (1 - dividerT) * min(t, next[ordered[pos + 1]].visibility)
+                } else {
+                    desiredTotal += Self.chipGap * min(t, next[ordered[pos + 1]].visibility)
+                }
+            }
         }
-        let totalGap = max(0, activeGapWeight - lastActiveT) * Self.chipGap
-        let desiredTotal = activeWidths + totalGap
         let scaleFit: CGFloat = desiredTotal > availableWidth && desiredTotal > 0
             ? availableWidth / desiredTotal
             : 1.0
@@ -399,26 +527,73 @@ final class OverflowDockView: NSView {
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+
+        // Hide inactive slots immediately.
+        for i in 0..<slots.count where next[i].visibility <= 0.002 {
+            if !slots[i].clip.isHidden { slots[i].clip.isHidden = true }
+            slots[i].chip.setRingSweep(0)
+        }
+
         var x = Self.horizontalInset
-        for (slot, t) in zip(slots, next) {
-            if t <= 0.002 {
-                if !slot.clip.isHidden { slot.clip.isHidden = true }
-                continue
-            }
+        var placedDivider = false
+        for (pos, index) in ordered.enumerated() {
+            let slot = slots[index]
+            let st = next[index]
+            let t = st.visibility
+
             if slot.clip.isHidden { slot.clip.isHidden = false }
             let w = slot.fullWidth * t * scaleFit
             slot.clip.frame = NSRect(x: x, y: chipY, width: w, height: CompressedAccountChipView.height)
 
-            let s = (0.88 + 0.12 * t) * scaleFit
-            let ty = (1 - t) * 4
+            // Directional tactile morph:
+            // - `.below` (left side): unfurls downward from the seam directly under its card,
+            //   tilting flat with perspective as the card above tucks into the seam.
+            // - `.above` (right side): glides in from the right edge with a subtle turn.
+            let s = (0.86 + 0.14 * t) * scaleFit
             var transform = CATransform3DIdentity
-            transform = CATransform3DTranslate(transform, 0, cy + ty, 0)
-            transform = CATransform3DScale(transform, s, s, 1)
-            transform = CATransform3DTranslate(transform, 0, -cy, 0)
+            transform.m34 = -1.0 / 420.0
+            if st.edge == .below {
+                let ty = -(1 - t) * 9.0
+                transform = CATransform3DTranslate(transform, 0, cy + ty, 0)
+                transform = CATransform3DRotate(transform, (1 - t) * 0.34, 1, 0, 0)
+                transform = CATransform3DScale(transform, s, s, 1)
+                transform = CATransform3DTranslate(transform, 0, -cy, 0)
+            } else {
+                let tx = (1 - t) * 6.0
+                let ty = (1 - t) * 2.0
+                transform = CATransform3DTranslate(transform, tx, cy + ty, 0)
+                transform = CATransform3DRotate(transform, -(1 - t) * 0.28, 0, 1, 0)
+                transform = CATransform3DScale(transform, s, s, 1)
+                transform = CATransform3DTranslate(transform, 0, -cy, 0)
+            }
             slot.chip.layer?.transform = transform
             slot.chip.layer?.opacity = Float(t)
+            slot.chip.setRingSweep(Self.smoothstep(0.18, 0.96, t))
 
-            x += w + Self.chipGap * t * scaleFit
+            x += w
+            if pos < ordered.count - 1 {
+                let nextT = next[ordered[pos + 1]].visibility
+                let isBoundary = pos == belowIndices.count - 1 && !aboveIndices.isEmpty
+                if isBoundary && dividerT > 0.02 {
+                    let span = (Self.dividerSlotWidth * dividerT + Self.chipGap * (1 - dividerT) * min(t, nextT)) * scaleFit
+                    let lineHeight = max(4, 16 * dividerT)
+                    groupDivider.isHidden = false
+                    groupDivider.frame = NSRect(
+                        x: x + (span - 1.5) / 2,
+                        y: chipY + (CompressedAccountChipView.height - lineHeight) / 2,
+                        width: 1.5,
+                        height: lineHeight
+                    )
+                    groupDivider.layer?.opacity = Float(dividerT)
+                    placedDivider = true
+                    x += span
+                } else {
+                    x += Self.chipGap * min(t, nextT) * scaleFit
+                }
+            }
+        }
+        if !placedDivider {
+            groupDivider.isHidden = true
         }
         CATransaction.commit()
     }

@@ -434,6 +434,16 @@ check(!geminiTruncated && geminiPrompt.contains("Fix the build") && geminiPrompt
 
 // Validate real local Antigravity summaries if present on this machine.
 let localGeminiConversations = GeminiSessionTransfer.conversations()
+check(GeminiLanguageServer.isVersion("3.0.0", atLeast: "3.0.0"), "Version check 3.0.0 >= 3.0.0")
+check(!GeminiLanguageServer.isVersion("2.8.1", atLeast: "3.0.0"), "Version check 2.8.1 < 3.0.0")
+check(GeminiLanguageServer.isVersion("3.2.0", atLeast: "3.0.0"), "Version check 3.2.0 >= 3.0.0")
+let rankedGemini4 = GeminiLanguageServer.cheapestGeminiModels(from: [
+    GeminiQuotaModel(id: "m_neon", label: "Gemini 4 Neon (High)", remainingFraction: 1, resetsAt: nil),
+    GeminiQuotaModel(id: "m_hyd", label: "Gemini 4 Hydrogen (Low)", remainingFraction: 1, resetsAt: nil),
+    GeminiQuotaModel(id: "m_carb_med", label: "Gemini 4 Carbon (Medium)", remainingFraction: 1, resetsAt: nil),
+    GeminiQuotaModel(id: "m_carb_low", label: "Gemini 4 Carbon (Low)", remainingFraction: 1, resetsAt: nil),
+])
+check(rankedGemini4.first?.id == "m_carb_low", "Cheapest Gemini 4 model ranks Carbon (Low) first: got \(rankedGemini4.first?.label ?? "nil")")
 print("Passed: Gemini quota parsing, cheapest model selection, idle 5h detection, trajectory extraction. Local Antigravity conversations readable: \(localGeminiConversations.count).")
 
 // Mistral / Vibe: provider naming, monthly budget parsing, reset formatting, no 5h session kick,
@@ -535,22 +545,28 @@ do {
     let scroll = fold.scrollView!
     check(dock.frame.height == OverflowDockView.height, "Overflow dock has fixed height \(OverflowDockView.height)pt")
 
-    // At scroll top: first 3 accounts visible (vis == 0), bottom 2 hidden (vis == 1).
+    // At scroll top: first 3 accounts visible (vis == 0), bottom 2 hidden (vis == 1) in [below] order [3, 4].
     check(dock.visibilities.count == 5, "Dock tracks all 5 account slots")
     check(dock.visibilities[0] < 0.01 && dock.visibilities[1] < 0.01 && dock.visibilities[2] < 0.01, "Top 3 cards hidden visibility is 0 at scroll top: \(dock.visibilities)")
     check(dock.visibilities[3] > 0.99 && dock.visibilities[4] > 0.99, "Bottom 2 cards (Gemini & Mistral) are fully shown in dock at scroll top: \(dock.visibilities)")
+    check(dock.displayedOrder == [3, 4], "At scroll top, dock shows [Gemini(3), Mistral(4)]: got \(dock.displayedOrder)")
 
-    // Half-scroll: card 0 partially scrolled off top produces fractional smoothstep visibility (0 < v < 1).
+    // Half-scroll: card 0 partially scrolled off top produces fractional smoothstep visibility (0 < v < 1)
+    // AND enters on the RIGHT of the conveyor belt (after remaining below chips)!
     let halfY = views[0].frame.height + views[1].frame.height * 0.6
     scroll.contentView.setBoundsOrigin(NSPoint(x: 0, y: halfY))
     fold.updateOverflowDock()
     check(dock.visibilities[0] > 0.05 && dock.visibilities[0] < 0.95, "Half-scrolling scrubs first chip smoothly (0 < v < 1): got \(dock.visibilities[0])")
+    check(dock.states[0].edge == .above && dock.states[4].edge == .below, "Scrolled-off top card is .above, bottom card is .below")
+    check(dock.displayedOrder.first == 4 || dock.displayedOrder.first == 3, "Remaining below chips stay on the left during scroll-down: got \(dock.displayedOrder)")
+    check(dock.displayedOrder.last == 0, "Newly hidden top card enters from the right during scroll-down: got \(dock.displayedOrder)")
 
-    // Programmatic click-to-jump scrolls to Mistral at bottom; top cards now appear in dock.
+    // Programmatic click-to-jump scrolls to Mistral at bottom; top cards now appear in dock in [0, 1] order.
     // (Mistral is 1 row tall, so card 1 still peeks slightly at the top edge -> ~0.88 visibility.)
     fold.scrollToAccount(at: 4, animated: false)
     check(dock.visibilities[0] > 0.99 && dock.visibilities[1] > 0.7, "Scrolling to bottom shows top 2 cards in dock: \(dock.visibilities)")
     check(dock.visibilities[4] < 0.01, "Scrolled-to Mistral card leaves the overflow dock: \(dock.visibilities)")
+    check(dock.displayedOrder == [0, 1], "At scroll bottom, dock shows [Claude95(0), Claude97(1)]: got \(dock.displayedOrder)")
 
     // Folding collapses the overflow dock cleanly.
     fold.setFolded(true, animated: false)

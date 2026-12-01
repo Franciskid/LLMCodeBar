@@ -420,25 +420,50 @@ final class GeminiLanguageServer: NSObject, URLSessionDelegate {
             .map { URL(fileURLWithPath: $0) }
     }
 
+    /// Minimum IDE version sent to Antigravity's Cloud Code endpoint so Gemini 4 models
+    /// and Gemini quota buckets are returned even when the local app bundle lags behind.
+    static let minimumIDEVersion = "3.0.0"
+    /// Fallback version tried automatically if the server gates Gemini buckets/models behind
+    /// an even newer version than `minimumIDEVersion`.
+    private static let fallbackIDEVersion = "99.0.0"
+
     static func appVersion(for appPath: String = defaultAppPath) -> String {
         let url = URL(fileURLWithPath: Launcher.expanding(appPath))
         if let version = Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String, !version.isEmpty {
             return version
         }
-        return "2.8.1"
+        return minimumIDEVersion
     }
 
-    init(appPath: String = defaultAppPath, geminiDir: String? = nil, appDataDir: String = "antigravity") throws {
+    static func effectiveIDEVersion(for appPath: String = defaultAppPath, minimum: String = minimumIDEVersion) -> String {
+        let installed = appVersion(for: appPath)
+        return isVersion(installed, atLeast: minimum) ? installed : minimum
+    }
+
+    static func isVersion(_ lhs: String, atLeast rhs: String) -> Bool {
+        let a = lhs.split(separator: ".").map { Int($0.prefix(while: \.isNumber)) ?? 0 }
+        let b = rhs.split(separator: ".").map { Int($0.prefix(while: \.isNumber)) ?? 0 }
+        let count = max(a.count, b.count)
+        for i in 0..<count {
+            let av = i < a.count ? a[i] : 0
+            let bv = i < b.count ? b[i] : 0
+            if av != bv { return av > bv }
+        }
+        return true
+    }
+
+    init(appPath: String = defaultAppPath, geminiDir: String? = nil, appDataDir: String = "antigravity", ideVersionOverride: String? = nil) throws {
         super.init()
         guard let binary = Self.executable(for: appPath) else {
             throw Self.error("Antigravity isn't installed at \(Launcher.expanding(appPath)). Install Antigravity, then try again.")
         }
 
+        let ideVersion = ideVersionOverride ?? Self.effectiveIDEVersion(for: appPath)
         var args = [
             "--standalone",
             "--override_ide_name", "antigravity",
             "--subclient_type", "hub",
-            "--override_ide_version", Self.appVersion(for: appPath),
+            "--override_ide_version", ideVersion,
             "--override_user_agent_name", "antigravity",
             "--https_server_port", "0",
             "--csrf_token", csrfToken,
@@ -543,14 +568,25 @@ final class GeminiLanguageServer: NSObject, URLSessionDelegate {
     /// Fetches account identity, quota windows, and available models through Antigravity.
     static func fetchUsage(for profile: LaunchProfile) throws -> GeminiUsageSnapshot {
         try GeminiAuthStore.withActivatedProfile(profile) {
-            let server = try GeminiLanguageServer(appPath: profile.appPath)
-            defer { server.stop() }
-            guard server.waitForAuth() else {
-                throw Self.error("Not signed in to Antigravity. Open Gemini from the menu to sign in.")
+            func query(ideVersionOverride: String? = nil) throws -> GeminiUsageSnapshot {
+                let server = try GeminiLanguageServer(appPath: profile.appPath, ideVersionOverride: ideVersionOverride)
+                defer { server.stop() }
+                guard server.waitForAuth() else {
+                    throw Self.error("Not signed in to Antigravity. Open Gemini from the menu to sign in.")
+                }
+                let statusJSON = try server.rpc("GetUserStatus", timeout: 20)
+                let summaryJSON = try? server.rpc("RetrieveUserQuotaSummary", timeout: 20)
+                return parseUsageSnapshot(userStatusJSON: statusJSON, quotaSummaryJSON: summaryJSON, now: Date())
             }
-            let statusJSON = try server.rpc("GetUserStatus", timeout: 20)
-            let summaryJSON = try? server.rpc("RetrieveUserQuotaSummary", timeout: 20)
-            let snapshot = parseUsageSnapshot(userStatusJSON: statusJSON, quotaSummaryJSON: summaryJSON, now: Date())
+
+            var snapshot = try query()
+            // If Antigravity's backend gated Gemini quota buckets behind a newer IDE version,
+            // retry once with the elevated version override before giving up.
+            if snapshot.windows.isEmpty,
+               let retried = try? query(ideVersionOverride: fallbackIDEVersion),
+               !retried.windows.isEmpty {
+                snapshot = retried
+            }
             if snapshot.account.email != nil || snapshot.account.name != nil {
                 GeminiAuthStore.snapshotLiveCredential(for: profile, confirmedAccount: snapshot.account)
             }
@@ -562,15 +598,27 @@ final class GeminiLanguageServer: NSObject, URLSessionDelegate {
     /// tiny prompt ("hi"), waits for the reply, and deletes the cascade so the sidebar stays clean.
     static func kickFiveHourSession(for profile: LaunchProfile) throws -> String {
         try GeminiAuthStore.withActivatedProfile(profile) {
-            let server = try GeminiLanguageServer(appPath: profile.appPath)
-            defer { server.stop() }
-            guard server.waitForAuth() else {
-                throw Self.error("Not signed in to Antigravity.")
+            func startServer(ideVersionOverride: String? = nil) throws -> (GeminiLanguageServer, GeminiUsageSnapshot) {
+                let server = try GeminiLanguageServer(appPath: profile.appPath, ideVersionOverride: ideVersionOverride)
+                guard server.waitForAuth() else {
+                    server.stop()
+                    throw Self.error("Not signed in to Antigravity.")
+                }
+                let statusJSON = try server.rpc("GetUserStatus", timeout: 20)
+                let snapshot = parseUsageSnapshot(userStatusJSON: statusJSON, quotaSummaryJSON: nil, now: Date())
+                return (server, snapshot)
             }
 
-            let statusJSON = try server.rpc("GetUserStatus", timeout: 20)
-            let snapshot = parseUsageSnapshot(userStatusJSON: statusJSON, quotaSummaryJSON: nil, now: Date())
-            let candidates = cheapestGeminiModels(from: snapshot.models)
+            var (server, snapshot) = try startServer()
+            var candidates = cheapestGeminiModels(from: snapshot.models)
+            if candidates.isEmpty,
+               let retry = try? startServer(ideVersionOverride: fallbackIDEVersion) {
+                server.stop()
+                server = retry.0
+                snapshot = retry.1
+                candidates = cheapestGeminiModels(from: snapshot.models)
+            }
+            defer { server.stop() }
             let chosen = candidates.first
 
             var startBody: [String: Any] = [
@@ -785,7 +833,7 @@ final class GeminiLanguageServer: NSObject, URLSessionDelegate {
         let family: Int
         if lower.contains("flash-lite") || lower.contains("flash lite") {
             family = 0
-        } else if lower.contains("flash") {
+        } else if lower.contains("flash") || lower.contains("carbon") {
             family = 1
         } else if lower.contains("argon") || lower.contains("hydrogen") {
             family = 2

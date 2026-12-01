@@ -303,6 +303,7 @@ final class AccountsFoldView: NSView {
     private var cardEntryIndices: [Int] = []
     private let document = FlippedView()
     private var scroll: NSScrollView?
+    private var scrollMaskLayer: CAGradientLayer?
     private var overflowDock: OverflowDockView?
     private var scrollObserver: NSObjectProtocol?
     private var scrollAnimationTimer: Timer?
@@ -355,6 +356,13 @@ final class AccountsFoldView: NSView {
             scroll.borderType = .noBorder
             scroll.documentView = document
             scroll.contentView.postsBoundsChangedNotifications = true
+            scroll.wantsLayer = true
+            let mask = CAGradientLayer()
+            mask.startPoint = CGPoint(x: 0.5, y: 0)
+            mask.endPoint = CGPoint(x: 0.5, y: 1)
+            mask.locations = [0.0, 0.035, 0.945, 1.0]
+            scroll.layer?.mask = mask
+            self.scrollMaskLayer = mask
             addSubview(scroll)
             self.scroll = scroll
 
@@ -473,10 +481,78 @@ final class AccountsFoldView: NSView {
     func updateOverflowDock() {
         guard let scroll, let overflowDock else { return }
         let visibleRect = scroll.contentView.bounds
-        let values = cardEntryIndices.map { index -> CGFloat in
-            OverflowDockView.visibility(forCardRect: entries[index].clip.frame, inVisibleRect: visibleRect)
+        let states = cardEntryIndices.map { index -> OverflowChipState in
+            OverflowDockView.state(forCardRect: entries[index].clip.frame, inVisibleRect: visibleRect)
         }
-        overflowDock.update(visibilities: values)
+        overflowDock.update(states: states)
+        updateScrollEdgeEffects(visibleRect: visibleRect)
+    }
+
+    /// Gently compresses cards as they cross the top/bottom edges of the scroll viewport
+    /// (linking the full card physically to its collapsed chip in the dock) and feathers
+    /// the scroll viewport's top/bottom alpha mask only when off-screen content exists there.
+    private func updateScrollEdgeEffects(visibleRect: NSRect) {
+        guard let scroll else { return }
+        let maxY = max(0, document.frame.height - visibleRect.height)
+        let topFade: CGFloat = folded ? 0 : min(1, max(0, visibleRect.minY / 18.0))
+        let bottomFade: CGFloat = folded ? 0 : min(1, max(0, (maxY - visibleRect.minY) / 18.0))
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        if let mask = scrollMaskLayer {
+            let flipped = scroll.layer?.isGeometryFlipped ?? false
+            let topAlpha = 1.0 - 0.85 * topFade
+            let bottomAlpha = 1.0 - 0.85 * bottomFade
+            let cTop = NSColor(white: 1, alpha: topAlpha).cgColor
+            let cSolid = NSColor.white.cgColor
+            let cBottom = NSColor(white: 1, alpha: bottomAlpha).cgColor
+            mask.frame = scroll.bounds
+            // In flipped coordinates y=0 is visual top; in non-flipped y=0 is visual bottom.
+            mask.colors = flipped ? [cTop, cSolid, cSolid, cBottom] : [cBottom, cSolid, cSolid, cTop]
+        }
+
+        for entry in entries {
+            guard let layer = entry.content.layer else { continue }
+            if folded {
+                if !CATransform3DIsIdentity(layer.transform) { layer.transform = CATransform3DIdentity }
+                if layer.opacity != 1 { layer.opacity = 1 }
+                continue
+            }
+            let rect = entry.clip.frame
+            guard rect.height > 0 else { continue }
+            let overlap = max(0, min(rect.maxY, visibleRect.maxY) - max(rect.minY, visibleRect.minY))
+            let hiddenFrac = 1 - (overlap / rect.height)
+            let bend = OverflowDockView.smoothstep(0.08, 0.92, hiddenFrac)
+            if bend <= 0.001 {
+                if !CATransform3DIsIdentity(layer.transform) { layer.transform = CATransform3DIdentity }
+                if layer.opacity != 1 { layer.opacity = 1 }
+                continue
+            }
+            let isAbove = rect.midY < visibleRect.midY
+            if entry.content is ProfileMenuItemView {
+                // ProfileMenuItemView is non-flipped (+Y up): visual top is rect.height,
+                // visual bottom is 0. Anchor on the edge that's still inside the viewport
+                // while gently narrowing and tilting the exiting side toward the seam.
+                let cx = rect.width / 2
+                let anchorY: CGFloat = isAbove ? 0 : rect.height
+                let scale = 1.0 - 0.055 * bend
+                let ty: CGFloat = (isAbove ? 5.0 : -5.0) * bend
+                let angle: CGFloat = (isAbove ? -0.11 : 0.11) * bend
+                var t = CATransform3DIdentity
+                t.m34 = -1.0 / 650.0
+                t = CATransform3DTranslate(t, cx, anchorY + ty, 0)
+                t = CATransform3DRotate(t, angle, 1, 0, 0)
+                t = CATransform3DScale(t, scale, scale, 1)
+                t = CATransform3DTranslate(t, -cx, -anchorY, 0)
+                layer.transform = t
+                layer.opacity = Float(1.0 - 0.65 * bend)
+            } else {
+                if !CATransform3DIsIdentity(layer.transform) { layer.transform = CATransform3DIdentity }
+                layer.opacity = Float(1.0 - 0.78 * bend)
+            }
+        }
+        CATransaction.commit()
     }
 
     /// The cards as they end up: clipped to their header line and slid up inside the
