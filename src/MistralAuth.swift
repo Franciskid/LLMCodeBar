@@ -607,16 +607,7 @@ enum MistralAuthStore {
     }
 
     private static func loadVaultedTokens(for dataDir: String) -> MistralOidcTokens? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: tokenVaultService,
-            kSecAttrAccount as String: normalizedDataDir(dataDir),
-            kSecReturnData as String: kCFBooleanTrue as Any,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data else {
+        guard let data = KeychainStore.read(service: tokenVaultService, account: normalizedDataDir(dataDir)) else {
             return nil
         }
         return try? parseOidcTokens(from: data)
@@ -624,19 +615,7 @@ enum MistralAuthStore {
 
     private static func saveVaultedTokens(_ tokens: MistralOidcTokens, for dataDir: String) {
         guard let data = try? JSONSerialization.data(withJSONObject: tokens.rawDict, options: []) else { return }
-        let identity: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: tokenVaultService,
-            kSecAttrAccount as String: normalizedDataDir(dataDir),
-        ]
-        let update: [String: Any] = [kSecValueData as String: data]
-        let status = SecItemUpdate(identity as CFDictionary, update as CFDictionary)
-        if status == errSecItemNotFound {
-            var add = identity
-            add[kSecValueData as String] = data
-            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-            SecItemAdd(add as CFDictionary, nil)
-        }
+        KeychainStore.write(data, service: tokenVaultService, account: normalizedDataDir(dataDir))
     }
 
     // MARK: HTTP / tRPC helpers

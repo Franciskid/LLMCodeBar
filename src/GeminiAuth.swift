@@ -292,35 +292,14 @@ enum GeminiAuthStore {
     // MARK: Per-profile Keychain vault (`LLMCodeBar.Gemini.Account`)
 
     private static func readVaultCredential(forKey key: String) -> Data? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: vaultService,
-            kSecAttrAccount as String: key,
-            kSecReturnData as String: kCFBooleanTrue as Any,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data, !data.isEmpty else {
+        guard let data = KeychainStore.read(service: vaultService, account: key), !data.isEmpty else {
             return nil
         }
         return data
     }
 
     private static func saveVaultCredential(_ data: Data, forKey key: String) {
-        let identity: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: vaultService,
-            kSecAttrAccount as String: key,
-        ]
-        let update: [String: Any] = [kSecValueData as String: data]
-        let status = SecItemUpdate(identity as CFDictionary, update as CFDictionary)
-        if status == errSecItemNotFound {
-            var add = identity
-            add[kSecValueData as String] = data
-            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-            SecItemAdd(add as CFDictionary, nil)
-        }
+        KeychainStore.write(data, service: vaultService, account: key)
     }
 
     // MARK: Local metadata cache (non-secret email/name/plan & active owner pointer)

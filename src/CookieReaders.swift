@@ -342,16 +342,7 @@ enum SafeStorageKeyCache {
     private static let cacheService = "LLM Usage Bar Cookie Key Cache"
 
     static func cachedKey(for sourceService: String) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: cacheService,
-            kSecAttrAccount as String: sourceService,
-            kSecReturnData as String: kCFBooleanTrue as Any,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
+        guard let data = KeychainStore.read(service: cacheService, account: sourceService),
               let key = String(data: data, encoding: .utf8),
               !key.isEmpty else {
             return nil
@@ -361,28 +352,11 @@ enum SafeStorageKeyCache {
 
     static func store(key: String, for sourceService: String) {
         guard let data = key.data(using: .utf8) else { return }
-        let identity: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: cacheService,
-            kSecAttrAccount as String: sourceService,
-        ]
-        let update: [String: Any] = [kSecValueData as String: data]
-        let status = SecItemUpdate(identity as CFDictionary, update as CFDictionary)
-        if status == errSecItemNotFound {
-            var add = identity
-            add[kSecValueData as String] = data
-            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-            SecItemAdd(add as CFDictionary, nil)
-        }
+        KeychainStore.write(data, service: cacheService, account: sourceService)
     }
 
     static func invalidate(for sourceService: String) {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: cacheService,
-            kSecAttrAccount as String: sourceService,
-        ]
-        SecItemDelete(query as CFDictionary)
+        KeychainStore.delete(service: cacheService, account: sourceService)
     }
 }
 
