@@ -23,7 +23,9 @@ final class ConfigStore {
         var config = existing
         config.autoApproveCookieAccess = existing.autoApproveCookieAccess ?? true
         migrateCodexRename(&config.profiles)
-        config.profiles = inferProfiles(existing: config.profiles)
+        let inferred = inferProfilesWithRemapping(existing: config.profiles)
+        config.profiles = inferred.profiles
+        remapMenuBarIDs(&config, using: inferred.replacedIDs)
         if config.configVersion == nil {
             // One-time migration for configs written before these options existed:
             // opt the user into launch-at-login (explicitly requested) and cookie access.
@@ -55,6 +57,10 @@ final class ConfigStore {
     }
 
     func inferProfiles(existing: [LaunchProfile]? = nil) -> [LaunchProfile] {
+        inferProfilesWithRemapping(existing: existing).profiles
+    }
+
+    private func inferProfilesWithRemapping(existing: [LaunchProfile]? = nil) -> (profiles: [LaunchProfile], replacedIDs: [String: String]) {
         let existingProfiles = existing ?? loadExistingProfilesWithoutInferring()
         var resultsByKey: [String: LaunchProfile] = [:]
         let existingByKey = Dictionary(uniqueKeysWithValues: existingProfiles.map { (profileKey(provider: $0.provider, dataDir: $0.dataDir), $0) })
@@ -167,6 +173,20 @@ final class ConfigStore {
         return deduplicated(resultsByKey.values)
     }
 
+    private func remapMenuBarIDs(_ config: inout AppConfig, using replacedIDs: [String: String]) {
+        guard !replacedIDs.isEmpty else { return }
+        if let id = config.menuBarProfileID, let replacement = replacedIDs[id] {
+            config.menuBarProfileID = replacement
+        }
+        if let ids = config.menuBarProfileIDs {
+            var seen = Set<String>()
+            config.menuBarProfileIDs = ids.compactMap { id in
+                let mapped = replacedIDs[id] ?? id
+                return seen.insert(mapped).inserted ? mapped : nil
+            }
+        }
+    }
+
     func createPendingProfile(provider: Provider) -> LaunchProfile {
         Paths.shared.ensureSupportDirectory()
         let appPath = defaultAppPath(for: provider)
@@ -242,9 +262,10 @@ final class ConfigStore {
         "\(provider.rawValue)|\(Launcher.expanding(dataDir))"
     }
 
-    private func deduplicated(_ profiles: Dictionary<String, LaunchProfile>.Values) -> [LaunchProfile] {
+    private func deduplicated(_ profiles: Dictionary<String, LaunchProfile>.Values) -> (profiles: [LaunchProfile], replacedIDs: [String: String]) {
         var uniqueByAccount: [String: LaunchProfile] = [:]
         var anonymous: [LaunchProfile] = []
+        var replacedIDs: [String: String] = [:]
 
         for profile in profiles {
             guard let key = accountKey(for: profile) else {
@@ -253,13 +274,38 @@ final class ConfigStore {
             }
 
             if let existing = uniqueByAccount[key] {
-                uniqueByAccount[key] = preferredProfile(existing, profile)
+                let (winner, loser) = mergeDuplicates(existing, profile)
+                uniqueByAccount[key] = winner
+                if loser.id != winner.id {
+                    replacedIDs[loser.id] = winner.id
+                    for (oldID, targetID) in replacedIDs where targetID == loser.id {
+                        replacedIDs[oldID] = winner.id
+                    }
+                }
             } else {
                 uniqueByAccount[key] = profile
             }
         }
 
-        return (Array(uniqueByAccount.values) + anonymous).sorted(by: sortProfiles)
+        return ((Array(uniqueByAccount.values) + anonymous).sorted(by: sortProfiles), replacedIDs)
+    }
+
+    private func mergeDuplicates(_ lhs: LaunchProfile, _ rhs: LaunchProfile) -> (winner: LaunchProfile, loser: LaunchProfile) {
+        let rhsWins = profileScore(rhs) > profileScore(lhs)
+        var winner = rhsWins ? rhs : lhs
+        let loser = rhsWins ? lhs : rhs
+        // Keep the user's custom label and session/display preferences when a healthier
+        // duplicate replaces an older stale entry for the same account.
+        if winner.menuBarLabel == nil { winner.menuBarLabel = loser.menuBarLabel }
+        if winner.autoStartSession == nil { winner.autoStartSession = loser.autoStartSession }
+        if winner.showSparklines == nil { winner.showSparklines = loser.showSparklines }
+        if winner.showLabels == nil { winner.showLabels = loser.showLabels }
+        if winner.showSessionWindow == nil { winner.showSessionWindow = loser.showSessionWindow }
+        if winner.showWeeklyWindows == nil { winner.showWeeklyWindows = loser.showWeeklyWindows }
+        if winner.showResetTimes == nil { winner.showResetTimes = loser.showResetTimes }
+        if winner.showManualResets == nil { winner.showManualResets = loser.showManualResets }
+        if winner.manualResetExpiryAlertHours == nil { winner.manualResetExpiryAlertHours = loser.manualResetExpiryAlertHours }
+        return (winner, loser)
     }
 
     private func accountKey(for profile: LaunchProfile) -> String? {
@@ -280,15 +326,12 @@ final class ConfigStore {
         return nil
     }
 
-    private func preferredProfile(_ lhs: LaunchProfile, _ rhs: LaunchProfile) -> LaunchProfile {
-        profileScore(rhs) > profileScore(lhs) ? rhs : lhs
-    }
-
     private func profileScore(_ profile: LaunchProfile) -> Int {
         var score = 0
         if profile.isPendingLogin != true { score += 1000 }
         if profile.signedIn == true { score += 100 }
         if profile.accountEmail != nil { score += 60 }
+        if profile.refreshError == nil { score += 50 }
         if profile.accountPlan != nil { score += 40 }
         if profile.accountUUID != nil { score += 30 }
         if profile.usage != nil { score += 15 }

@@ -84,7 +84,7 @@ enum Launcher {
 
         if let running = RunningProfileDetector.runningApplication(for: profile) {
             if !quietly {
-                running.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+                bringToFront(running, appURL: appURL)
             }
             return
         }
@@ -115,6 +115,79 @@ enum Launcher {
             }
         }
         try process.run()
+    }
+
+    /// Brings a running instance forward and reopens its main window when it has no
+    /// visible window on screen (e.g. an Electron app whose window was closed with the
+    /// red button and kept running in the background). Plain `NSRunningApplication.activate`
+    /// never sends `kAEReopenApplication` (`aevt`/`rapp`), so Electron's `app.on('activate')`
+    /// never fires and nothing appears.
+    private static func bringToFront(_ running: NSRunningApplication, appURL: URL) {
+        running.unhide()
+        running.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+        guard !hasVisibleWindow(for: running.processIdentifier) else { return }
+
+        let siblingCount: Int
+        if let bundleID = running.bundleIdentifier {
+            siblingCount = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                .filter { !$0.isTerminated && $0.processIdentifier > 0 }
+                .count
+        } else {
+            siblingCount = 1
+        }
+
+        if siblingCount <= 1 {
+            // Sole instance: LaunchServices delivers `rapp` without prompting for
+            // Automation permission.
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.activates = true
+            configuration.createsNewApplicationInstance = false
+            NSWorkspace.shared.openApplication(
+                at: running.bundleURL ?? appURL,
+                configuration: configuration)
+        } else {
+            // Multiple instances of the same bundle: address this PID directly so
+            // LaunchServices cannot wake a different account's window instead.
+            sendReopenEvent(to: running.processIdentifier)
+        }
+    }
+
+    static func hasVisibleWindow(for pid: pid_t) -> Bool {
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        return list.contains { info in
+            guard let ownerPID = info[kCGWindowOwnerPID as String] as? Int32, ownerPID == pid else { return false }
+            let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
+            guard layer == 0 else { return false }
+            guard let bounds = info[kCGWindowBounds as String] as? [String: Any],
+                  let width = bounds["Width"] as? Double,
+                  let height = bounds["Height"] as? Double else { return false }
+            return width >= 50 && height >= 50
+        }
+    }
+
+    /// `aevt`/`rapp` (`kAEReopenApplication`) aimed at a specific process.
+    static func reopenEvent(forPID pid: pid_t) -> NSAppleEventDescriptor {
+        let coreClass = AEEventClass(0x61657674) // 'aevt'
+        let reopenID = AEEventID(0x72617070)     // 'rapp'
+        return NSAppleEventDescriptor(
+            eventClass: coreClass,
+            eventID: reopenID,
+            targetDescriptor: NSAppleEventDescriptor(processIdentifier: pid),
+            returnID: AEReturnID(-1),            // kAutoGenerateReturnID
+            transactionID: AETransactionID(0))   // kAnyTransactionID
+    }
+
+    @discardableResult
+    static func sendReopenEvent(to pid: pid_t) -> Bool {
+        do {
+            try reopenEvent(forPID: pid).sendEvent(options: .noReply, timeout: 5)
+            return true
+        } catch {
+            return false
+        }
     }
 
     static func bundleIdentifier(for appPath: String) -> String? {

@@ -95,9 +95,18 @@ enum ClaudeLinkRouter {
     }
 
     /// The callback from a sign-in started in the system browser, e.g.
-    /// `claude://login/app-google-auth?code=…`.
-    private static func isSignInCallback(_ url: URL) -> Bool {
-        (url.host ?? "").caseInsensitiveCompare("login") == .orderedSame
+    /// `claude://login/app-google-auth?code=…`, `claude://magic-link/…`,
+    /// `claude://sso-callback/…`, or `claude://google-auth/…`.
+    static func isSignInCallback(_ url: URL) -> Bool {
+        let host = (url.host ?? "").lowercased()
+        let signInSegments = ["login", "magic-link", "sso-callback", "google-auth"]
+        if signInSegments.contains(host) {
+            return true
+        }
+        let path = url.path.lowercased()
+        return signInSegments.contains { segment in
+            path == "/\(segment)" || path.hasPrefix("/\(segment)/")
+        }
     }
 
     /// Hands the URL to one specific instance. LaunchServices can only address an

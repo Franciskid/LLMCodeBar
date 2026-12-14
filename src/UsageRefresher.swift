@@ -54,6 +54,7 @@ enum UsageRefresher {
         let endpoint = "https://claude.ai/api/organizations/{org}/usage"
         do {
             let cookieHeader = try claudeCookieHeader(for: profile, allowKeychain: true)
+            try validateClaudeSession(cookieHeader: cookieHeader)
             let orgID = try claudeOrganizationID(cookieHeader: cookieHeader)
             let response = try SimpleHTTP.get(
                 URL(string: "https://claude.ai/api/organizations/\(orgID)/usage")!,
@@ -162,19 +163,36 @@ enum UsageRefresher {
             ])
     }
 
+    /// Claude Desktop leaves non-auth cookies like `lastActiveOrg` behind after a logout.
+    /// Without `sessionKey`, `/api/organizations/{org}/usage` fails with a cryptic HTTP 403.
+    static func validateClaudeSession(cookieHeader: String) throws {
+        guard let sessionKey = cookieValue("sessionKey", in: cookieHeader),
+              !sessionKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw NSError(
+                domain: "LLMUsageBar.Claude",
+                code: 401,
+                userInfo: [NSLocalizedDescriptionKey: "Signed out of Claude Desktop. Click Connect Claude… to sign in inside the Claude app (browser sign-ins don't carry over)."])
+        }
+    }
+
     private static func refreshClaude(_ profile: LaunchProfile, allowKeychain: Bool) -> LaunchProfile {
         var profile = profile
         do {
             let cookieHeader = try claudeCookieHeader(for: profile, allowKeychain: allowKeychain)
+            try validateClaudeSession(cookieHeader: cookieHeader)
             // Ask who is actually signed in. A data directory keeps the previous
             // account's caches after a sign-in to another one, so guessing from local
             // files is exactly what mislabelled accounts and hid their history.
+            let accountVerified: Bool
             if let account = try? claudeAccount(cookieHeader: cookieHeader) {
                 profile.apply(serverAccount: account)
+                accountVerified = true
+            } else {
+                accountVerified = false
             }
             let orgID = try claudeOrganizationID(cookieHeader: cookieHeader)
             profile.organizationUUID = orgID
-            let usage = try claudeUsage(cookieHeader: cookieHeader, orgID: orgID, profile: profile)
+            let usage = try claudeUsage(cookieHeader: cookieHeader, orgID: orgID, profile: profile, accountVerified: accountVerified)
             profile.usage = usage
             profile.usageStale = false
             profile.refreshError = nil
@@ -437,13 +455,19 @@ enum UsageRefresher {
         throw NSError(domain: "LLMUsageBar.Claude", code: lastStatus, userInfo: [NSLocalizedDescriptionKey: "Claude account unavailable (HTTP \(lastStatus))"])
     }
 
-    private static func claudeUsage(cookieHeader: String, orgID: String, profile: LaunchProfile) throws -> UsageInfo {
+    private static func claudeUsage(cookieHeader: String, orgID: String, profile: LaunchProfile, accountVerified: Bool = true) throws -> UsageInfo {
         let response = try SimpleHTTP.get(
             URL(string: "https://claude.ai/api/organizations/\(orgID)/usage")!,
             headers: claudeHeaders(cookieHeader: cookieHeader))
         guard response.statusCode == 200,
               let json = try JSONSerialization.jsonObject(with: response.data) as? [String: Any] else {
-            throw NSError(domain: "LLMUsageBar.Claude", code: response.statusCode, userInfo: [NSLocalizedDescriptionKey: "Claude usage HTTP \(response.statusCode)"])
+            let message: String
+            if (response.statusCode == 401 || response.statusCode == 403), !accountVerified {
+                message = "Claude Desktop session expired (HTTP \(response.statusCode)). Click Connect Claude… to sign in inside the Claude app."
+            } else {
+                message = "Claude usage HTTP \(response.statusCode)"
+            }
+            throw NSError(domain: "LLMUsageBar.Claude", code: response.statusCode, userInfo: [NSLocalizedDescriptionKey: message])
         }
 
         var windows: [UsageWindow] = []

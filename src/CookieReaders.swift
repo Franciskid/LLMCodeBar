@@ -19,7 +19,7 @@ enum ElectronCookieReader {
         let sql = "select host_key,name,value,hex(encrypted_value) from cookies where \(domainPredicate) order by host_key,name;"
         let output = try ProcessRunner.run(
             "/usr/bin/sqlite3",
-            arguments: ["-separator", "\t", cookieURL.path, sql],
+            arguments: ["-cmd", ".timeout 2000", "-separator", "\t", cookieURL.path, sql],
             timeout: 5)
 
         func parse(with passphrase: String?) -> [Cookie] {

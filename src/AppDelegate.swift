@@ -62,8 +62,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Every `claude://` link macOS hands us, forwarded to the right Claude window.
     func application(_ application: NSApplication, open urls: [URL]) {
+        var sawSignIn = false
         for url in urls where url.scheme?.caseInsensitiveCompare(ClaudeLinkRouter.scheme) == .orderedSame {
+            if ClaudeLinkRouter.isSignInCallback(url) {
+                sawSignIn = true
+            }
             ClaudeLinkRouter.route(url)
+        }
+        if sawSignIn {
+            // Give Claude a moment to finish exchanging the callback and flush its
+            // new session cookie, then refresh so the UI updates promptly.
+            for delay in [4.0, 12.0] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.refreshAllAsync()
+                }
+            }
         }
     }
 
@@ -406,6 +419,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             },
             onActivityLogViewed: { [weak self] in
                 self?.rebuildMenu()
+            },
+            onRequestRefresh: { [weak self] in
+                self?.refreshAllAsync()
             })
         if let section { settingsWindow?.select(sectionNamed: section) }
         settingsWindow?.showWindow(nil)
@@ -455,11 +471,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     profile.resetAlertMinutes = live.resetAlertMinutes
                     profile.showManualResets = live.showManualResets
                     profile.manualResetExpiryAlertHours = live.manualResetExpiryAlertHours
-                    profile.autoStartSession = live.autoStartSession
-                    profile.menuBarLabel = live.menuBarLabel
+                    profile.autoStartSession = live.autoStartSession ?? reading.autoStartSession
+                    profile.menuBarLabel = live.menuBarLabel ?? reading.menuBarLabel
                     return profile
                 }
-                merged.profiles += self.config.profiles.filter { live in !merged.profiles.contains { $0.id == live.id } }
+                // Only preserve profiles added in Settings while this refresh was in flight;
+                // never resurrect duplicates that ConfigStore deduplicated away.
+                merged.profiles += self.config.profiles.filter { live in
+                    !startedWithIDs.contains(live.id) && !merged.profiles.contains { $0.id == live.id }
+                }
+                let validIDs = Set(merged.profiles.map(\.id))
+                if let pinned = merged.menuBarProfileID, !validIDs.contains(pinned) {
+                    merged.menuBarProfileID = refreshed.menuBarProfileID
+                }
+                if let pinnedIDs = merged.menuBarProfileIDs, pinnedIDs.contains(where: { !validIDs.contains($0) }) {
+                    merged.menuBarProfileIDs = refreshed.menuBarProfileIDs
+                }
                 self.config = merged
                 ConfigStore.shared.save(merged)
                 ResetReminder.sync(merged.profiles)
@@ -468,9 +495,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.noteRestoredSessions(restored)
                 self.refreshClaudeUpdatePlan()
                 self.syncClaudeLinkHandler()
-                // Note: we deliberately don't reload the open Settings window here.
-                // It applies edits immediately, so reloading it would just fight the
-                // user and make controls appear to reset.
+                // Update only read-only connection/usage status in the open Settings window
+                // so a reconnected account clears its error banner without fighting user edits.
+                self.settingsWindow?.syncProfileReadings(self.config)
                 self.updateStatusIcon()
                 self.rebuildMenu()
                 // An update found while the app was busy goes in at the next quiet moment.

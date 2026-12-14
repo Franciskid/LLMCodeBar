@@ -576,6 +576,84 @@ do {
     print("Passed: Smooth native-scroll overflow dock (3-card bypass, top/half-scroll/bottom scrubbing, click-to-scroll, fold collapse).")
 }
 
+// Reconnection fixes: sign-in URL callback matching, Claude signed-out detection,
+// hidden-window reopen Apple Event, and live Settings banner sync.
+do {
+    let signInURLs = [
+        "claude://login/app-google-auth?code=abc&hop_nonce=123",
+        "claude://magic-link/abc123",
+        "claude://sso-callback?code=xyz",
+        "claude://google-auth?code=xyz",
+        "claude://claude.ai/magic-link/token",
+        "claude://claude.ai/login/app-google-auth?code=1",
+    ]
+    for raw in signInURLs {
+        check(ClaudeLinkRouter.isSignInCallback(URL(string: raw)!), "Recognizes sign-in callback URL: \(raw)")
+    }
+    let nonSignInURLs = [
+        "claude://claude.ai/chat/12345",
+        "claude://claude.ai/new",
+        "claude://code/continue",
+    ]
+    for raw in nonSignInURLs {
+        check(!ClaudeLinkRouter.isSignInCallback(URL(string: raw)!), "Does not treat chat URL as sign-in callback: \(raw)")
+    }
+
+    // Missing sessionKey (even with stale lastActiveOrg) must report signed-out clearly.
+    var missingSessionError: String?
+    do {
+        try UsageRefresher.validateClaudeSession(cookieHeader: "lastActiveOrg=873bfd9c; cf_clearance=abc")
+    } catch {
+        missingSessionError = error.localizedDescription
+    }
+    check(missingSessionError?.contains("Signed out of Claude Desktop") == true, "Missing sessionKey produces signed-out message: \(missingSessionError ?? "nil")")
+
+    var validSessionFailed = false
+    do {
+        try UsageRefresher.validateClaudeSession(cookieHeader: "lastActiveOrg=873bfd9c; sessionKey=sk-ant-sid01-test")
+    } catch {
+        validSessionFailed = true
+    }
+    check(!validSessionFailed, "Present sessionKey passes session validation")
+
+    // Hidden-window reopen event uses 'aevt'/'rapp'.
+    let event = Launcher.reopenEvent(forPID: getpid())
+    check(event.eventClass == AEEventClass(0x61657674), "Reopen event class is 'aevt'")
+    check(event.eventID == AEEventID(0x72617070), "Reopen event ID is 'rapp'")
+
+    // SettingsWindowController updates connection banner in place when a refresh succeeds.
+    var disconnected = LaunchProfile.pending(provider: .claude, appPath: "/Applications/Claude.app", dataDir: "/tmp/claude-95")
+    disconnected.isPendingLogin = false
+    disconnected.signedIn = true
+    disconnected.accountEmail = "franciskid95@gmail.com"
+    disconnected.menuBarLabel = "95"
+    disconnected.refreshError = "Signed out of Claude Desktop. Click Connect Claude… to sign in inside the Claude app (browser sign-ins don't carry over)."
+    var initialConfig = AppConfig(launchAtLogin: false, autoApproveCookieAccess: true, configVersion: 1, profiles: [disconnected])
+    let settings = SettingsWindowController(
+        config: initialConfig,
+        onChange: { _ in },
+        onCheckForUpdates: { _ in })
+    settings.selectAccount(id: disconnected.id)
+    check(!settings.isConnectionBannerHidden, "Connection error banner is shown when refreshError is set")
+    check(settings.connectionBannerMessage.contains("Signed out of Claude Desktop"), "Connection error banner shows signed-out message")
+
+    var reconnected = disconnected
+    reconnected.refreshError = nil
+    reconnected.usageStale = false
+    reconnected.usage = UsageInfo(
+        source: "claude-web",
+        status: nil,
+        windows: [UsageWindow(title: "5h", usedPercent: 10, remainingPercent: 90, resetsAt: nil)],
+        creditsRemaining: nil,
+        accountEmail: "franciskid95@gmail.com",
+        accountPlan: "Pro",
+        updatedAt: Date())
+    initialConfig.profiles = [reconnected]
+    settings.syncProfileReadings(initialConfig)
+    check(settings.isConnectionBannerHidden, "Connection error banner hides automatically once refresh succeeds")
+    print("Passed: Account reconnection (sign-in URL routing, signed-out detection, reopen event, live Settings banner sync).")
+}
+
 if CommandLine.arguments.contains("--test-codex-import") {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("LLMCodeBar-integration-" + UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: folder) }

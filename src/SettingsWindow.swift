@@ -9,6 +9,7 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
     /// Runs a check against GitHub, reporting progress back into `statusLabel`.
     private let onCheckForUpdates: (@escaping (String) -> Void) -> Void
     private let onActivityLogViewed: (() -> Void)?
+    private let onRequestRefresh: (() -> Void)?
 
     private let table = NSTableView()
 
@@ -118,11 +119,13 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
     init(config: AppConfig,
          onChange: @escaping (@escaping (inout AppConfig) -> Void) -> Void,
          onCheckForUpdates: @escaping (@escaping (String) -> Void) -> Void,
-         onActivityLogViewed: (() -> Void)? = nil) {
+         onActivityLogViewed: (() -> Void)? = nil,
+         onRequestRefresh: (() -> Void)? = nil) {
         self.config = config
         self.onChange = onChange
         self.onCheckForUpdates = onCheckForUpdates
         self.onActivityLogViewed = onActivityLogViewed
+        self.onRequestRefresh = onRequestRefresh
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 800, height: 650),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -244,6 +247,62 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
         loadSelection()
         refreshMenuBarSection()
         navigate(to: index)
+    }
+
+    /// Merges refreshed usage, identity, and connection errors from a background refresh
+    /// without touching editable fields or preference checkboxes.
+    func syncProfileReadings(_ newConfig: AppConfig) {
+        let readingsByID = Dictionary(uniqueKeysWithValues: newConfig.profiles.map { ($0.id, $0) })
+        let previousCount = config.profiles.count
+        for index in config.profiles.indices {
+            guard let reading = readingsByID[config.profiles[index].id] else { continue }
+            config.profiles[index].usage = reading.usage
+            config.profiles[index].usageStale = reading.usageStale
+            config.profiles[index].refreshError = reading.refreshError
+            config.profiles[index].signedIn = reading.signedIn
+            config.profiles[index].isPendingLogin = reading.isPendingLogin
+            config.profiles[index].accountEmail = reading.accountEmail
+            config.profiles[index].accountName = reading.accountName
+            config.profiles[index].accountPlan = reading.accountPlan
+            config.profiles[index].accountUUID = reading.accountUUID
+            config.profiles[index].organizationUUID = reading.organizationUUID
+            config.profiles[index].identityVerified = reading.identityVerified
+        }
+        let existingIDs = Set(config.profiles.map(\.id))
+        let added = newConfig.profiles.filter { !existingIDs.contains($0.id) }
+        if !added.isEmpty {
+            config.profiles.append(contentsOf: added)
+        }
+
+        if config.profiles.count != previousCount {
+            let keepID = selectedID
+            table.reloadData()
+            restoreSelection(id: keepID)
+        } else if !config.profiles.isEmpty {
+            table.reloadData(
+                forRowIndexes: IndexSet(integersIn: 0..<config.profiles.count),
+                columnIndexes: IndexSet(integer: 0))
+        }
+
+        let row = table.selectedRow
+        guard row >= 0, row < config.profiles.count else { return }
+        let profile = config.profiles[row]
+        updateAccountHeader(for: profile)
+        updateAntigravityConnection(for: profile)
+        updateConnectionBanner(for: profile)
+        updateSessionControls(for: profile)
+        updateManualInventory(for: profile)
+        resizeAccountSection()
+    }
+
+    var isConnectionBannerHidden: Bool { accountErrorBanner.isHidden }
+    var connectionBannerMessage: String { accountErrorLabel.stringValue }
+
+    func selectAccount(id: String) {
+        guard let index = config.profiles.firstIndex(where: { $0.id == id }) else { return }
+        table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        loadSelection()
+        navigate(to: 2)
     }
 
     private func commit(_ mutate: @escaping (inout AppConfig) -> Void) {
@@ -945,6 +1004,14 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
             ? (profile.defaultMenuBarLabel.isEmpty ? "No email yet" : "Empty = \(profile.defaultMenuBarLabel), the first 2 characters of the email")
             : "Turn on \"Show a label on each app icon\" below to use it"
 
+        updateSessionControls(for: profile)
+        updateAccountHeader(for: profile)
+        updateManualInventory(for: profile)
+        resizeAccountSection()
+        statusLabel.stringValue = ""
+    }
+
+    private func updateSessionControls(for profile: LaunchProfile) {
         let signedIn = profile.signedIn == true
         let supportsSessionKick = profile.provider != .mistral
         autoStartSession.isEnabled = signedIn && supportsSessionKick
@@ -960,7 +1027,9 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
             : (sessionRunning
                 ? "The 5-hour session is already running, nothing to start."
                 : "Send a tiny \"hi\" now to start the 5-hour window.")
+    }
 
+    private func updateAccountHeader(for profile: LaunchProfile) {
         if profile.isPendingLogin == true {
             accountTitle.stringValue = "Connect \(profile.provider.rawValue)"
             accountSubtitle.stringValue = "Sign in when the window opens"
@@ -977,6 +1046,9 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
             }
             accountSubtitle.stringValue = subtitleParts.joined(separator: "  ·  ")
         }
+    }
+
+    private func updateManualInventory(for profile: LaunchProfile) {
         for view in manualInventory.arrangedSubviews { manualInventory.removeArrangedSubview(view); view.removeFromSuperview() }
         if let inventory = profile.usage?.manualResets {
             for group in inventory.allowances where group.unexpired(at: Date()) {
@@ -993,8 +1065,6 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
         if manualInventory.arrangedSubviews.isEmpty {
             manualInventory.addArrangedSubview(helpLabel(profile.usage?.manualResets?.error != nil ? "Inventory unavailable" : "No manual resets available"))
         }
-        resizeAccountSection()
-        statusLabel.stringValue = ""
     }
 
     private func clearAccountSection() {
@@ -1191,7 +1261,12 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
         let appName = profile.provider == .gemini ? "Antigravity" : profile.provider.displayName
         do {
             try Launcher.launch(profile)
-            statusLabel.stringValue = "Opened \(appName). Finish signing in there, then click Rescan or Refresh."
+            statusLabel.stringValue = "Opened \(appName). Sign in inside the \(appName) window, then click Rescan or Refresh."
+            for delay in [8.0, 20.0] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.onRequestRefresh?()
+                }
+            }
         } catch {
             statusLabel.stringValue = "Couldn't open \(appName): \(error.localizedDescription)"
         }
@@ -1267,7 +1342,10 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
         commit { cfg in cfg.profiles = ConfigStore.shared.inferProfiles(existing: cfg.profiles) }
         table.reloadData()
         restoreSelection(id: keepID)
-        statusLabel.stringValue = "Found \(config.profiles.count) connected account(s)."
+        onRequestRefresh?()
+        statusLabel.stringValue = onRequestRefresh != nil
+            ? "Found \(config.profiles.count) account(s). Refreshing connection status…"
+            : "Found \(config.profiles.count) connected account(s)."
     }
 
     // MARK: General actions
